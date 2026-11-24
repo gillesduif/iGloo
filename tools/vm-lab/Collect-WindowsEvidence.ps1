@@ -418,9 +418,13 @@ Invoke-Section 'igloo logs' {
     foreach ($file in $files) { Save-Text (Join-Path 'logs' $file.Name) (Read-SharedText $file.FullName $maxLogBytes) }
     $newest = $files | Select-Object -Last 1
     if ($newest) {
-        $text = Read-SharedText $newest.FullName $maxLogBytes
-        $errors = @($text -split "`r?`n" | Where-Object { $_ -match '\[(ERR|FTL)\]' })
-        $script:facts.Add(('wizard log: {0} file(s); newest {1} ({2:N0} bytes) with {3} error line(s)' -f $files.Count, $newest.Name, $newest.Length, $errors.Count))
+        # The wizard and the CLI process that runs its backend each write a file per day.
+        $today = @($files | Where-Object { $_.LastWriteTime.Date -eq $newest.LastWriteTime.Date })
+        $errors = @(foreach ($file in $today) {
+            (Read-SharedText $file.FullName $maxLogBytes) -split "`r?`n" | Where-Object { $_ -match '\[(ERR|FTL)\]' } |
+                ForEach-Object { '{0}: {1}' -f $file.Name, $_ }
+        })
+        $script:facts.Add(('wizard log: {0} file(s); {1} of the newest day ({2}) with {3} error line(s)' -f $files.Count, $today.Count, (($today | ForEach-Object Name) -join ', '), $errors.Count))
         Save-Text 'wizard-log-errors.txt' ($errors -join "`r`n")
     }
 }
