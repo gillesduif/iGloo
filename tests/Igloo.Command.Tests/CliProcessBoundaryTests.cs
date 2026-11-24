@@ -42,6 +42,42 @@ public sealed class CliProcessBoundaryTests
         return executable;
     }
 
+    [Theory]
+    // Without the detachment the started program takes the caller's line and writes into the caller's stream.
+    [InlineData("inherited", "child:secret", "parent:")]
+    [InlineData("detached", "parent:secret", "child:")]
+    public async Task A_program_the_session_starts_reaches_the_machine_stream_only_without_the_detachment(
+        string mode, string expected, string absent)
+    {
+        var start = new ProcessStartInfo(StreamFixtureExecutable())
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        start.ArgumentList.Add("--handle-probe");
+        start.ArgumentList.Add(mode);
+        using var process = Process.Start(start)!;
+        try
+        {
+            await process.StandardInput.WriteLineAsync("secret");
+            process.StandardInput.Close();
+            var output = await process.StandardOutput.ReadToEndAsync().WaitAsync(TimeSpan.FromSeconds(30));
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
+
+            Assert.Equal(0, process.ExitCode);
+            Assert.Contains(expected, output, StringComparison.Ordinal);
+            Assert.DoesNotContain(absent + "secret", output, StringComparison.Ordinal);
+        }
+        finally
+        {
+            // A probe that waits on input nobody sends must not outlive the test.
+            if (!process.HasExited) process.Kill(entireProcessTree: true);
+        }
+    }
+
     [Fact]
     public void BuiltCliCarriesTheProviderFirstBootPayload()
     {

@@ -6,6 +6,8 @@
     <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <!-- The [LibraryImport] source generator emits unsafe marshalling stubs. -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <!-- Each executable directory is an independently hashed runtime package.
          Keep RID outputs beside the portable package, never nested inside it. -->
     <OutputPath Condition="'$(RuntimeIdentifier)' == ''">bin\$(Configuration)\portable\</OutputPath>

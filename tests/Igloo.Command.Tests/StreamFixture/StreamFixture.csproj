@@ -7,8 +7,12 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <IsPackable>false</IsPackable>
+    <!-- The linked [LibraryImport] file needs generated unsafe stubs. -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
+    <!-- The product's own code, so the probe exercises what the CLI runs. -->
+    <Compile Include="../../../src/Igloo.Cli/Igloo.Cli/ProtocolHandles.cs" Link="ProtocolHandles.cs" />
     <ProjectReference Include="../../../src/Igloo.Command.Contracts/Igloo.Command.Contracts.csproj" />
     <ProjectReference Include="../../../src/Igloo.Core.Runtime/Igloo.Core.Runtime.csproj" />
   </ItemGroup>

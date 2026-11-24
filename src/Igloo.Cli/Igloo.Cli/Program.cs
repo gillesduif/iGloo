@@ -1,5 +1,8 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Text.Json;
 using System.Text;
+using System.Threading.Channels;
 using Igloo.Command.Contracts;
 using Igloo.Core.Host;
 using Igloo.Core.Safety;
@@ -10,7 +13,8 @@ internal static class Program
 {
     private static async Task<int> Main(string[] args)
     {
-        if (args is ["invoke", "--machine"])
+        var session = CliApplication.IsSessionCommand(args);
+        if (args is ["invoke", "--machine"] || session)
             Console.InputEncoding = new UTF8Encoding(false, true);
         using var cancellation = new CancellationTokenSource();
         Console.CancelKeyPress += (_, eventArgs) =>
@@ -18,15 +22,22 @@ internal static class Program
             eventArgs.Cancel = true;
             cancellation.Cancel();
         };
+        var streams = (Input: Console.In, Output: Console.Out, Error: Console.Error);
         try
         {
+            // A session starts system tools for hours; none of them may read or write its machine stream.
+            if (session) streams = ProtocolHandles.Detach();
             if (CliApplication.IsHelpCommand(args))
                 return await CliApplication.WriteHelpAsync(Console.Out).ConfigureAwait(false);
-            var backend = await IglooHost.CreateAsync(FindDistrosDirectory(),
-                cancellation.Token).ConfigureAwait(false);
+            // The Community wizard's session gets the backend the wizard used to host itself.
+            var backend = CliApplication.IsCommunitySession(args)
+                ? await IglooHost.CreateCommunityAsync(FindDistrosDirectory(),
+                    cancellation.Token).ConfigureAwait(false)
+                : await IglooHost.CreateAsync(FindDistrosDirectory(),
+                    cancellation.Token).ConfigureAwait(false);
             await using var backendDisposal = backend.ConfigureAwait(false);
-            return await CliApplication.RunAsync(args, backend.Commands, Console.In, Console.Out,
-                Console.Error, cancellation.Token).ConfigureAwait(false);
+            return await CliApplication.RunAsync(args, backend.Commands, streams.Input, streams.Output,
+                streams.Error, cancellation.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -36,7 +47,7 @@ internal static class Program
         catch (Exception)
         {
             // Startup failures have no trusted command result. Never write raw exception text.
-            await Console.Error.WriteLineAsync("LocalBackendInitializationFailed").ConfigureAwait(false);
+            await streams.Error.WriteLineAsync("LocalBackendInitializationFailed").ConfigureAwait(false);
             return 4;
         }
 #pragma warning restore CA1031
@@ -133,6 +144,12 @@ internal static class CliApplication
     internal static bool IsHelpCommand(string[] args) =>
         args is ["help"] or ["--help"] or ["--", "help"];
 
+    internal static bool IsCommunitySession(string[] args) =>
+        args is ["invoke", "--machine", "--session", CommunityCapabilities.SessionProfile];
+
+    internal static bool IsSessionCommand(string[] args) =>
+        args is ["invoke", "--machine", "--session"] || IsCommunitySession(args);
+
     internal static async Task<int> WriteHelpAsync(TextWriter output)
     {
         await output.WriteLineAsync("iGloo CLI commands:").ConfigureAwait(false);
@@ -165,19 +182,36 @@ internal static class CliApplication
         CancellationToken cancellationToken = default) =>
         RunAsync(args, dispatcher, input, output, error, null, cancellationToken);
 
+    internal static Task<int> RunAsync(string[] args, ICommandDispatcher dispatcher,
+        TextReader input, TextWriter output, TextWriter error,
+        TimeSpan? machineOutputTimeout, CancellationToken cancellationToken = default) =>
+        RunAsync(args, dispatcher, input, output, error, machineOutputTimeout, EndProcess, cancellationToken);
+
+    // Ended the way the caller's own process ends when it is killed: at once, with nothing run on the way out.
+    private static void EndProcess()
+    {
+        using var self = Process.GetCurrentProcess();
+        self.Kill();
+    }
+
     internal static async Task<int> RunAsync(string[] args, ICommandDispatcher dispatcher,
         TextReader input, TextWriter output, TextWriter error,
-        TimeSpan? machineOutputTimeout, CancellationToken cancellationToken = default)
+        TimeSpan? machineOutputTimeout, Action abandonSession,
+        CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(args);
         ArgumentNullException.ThrowIfNull(dispatcher);
         ArgumentNullException.ThrowIfNull(input);
         ArgumentNullException.ThrowIfNull(output);
         ArgumentNullException.ThrowIfNull(error);
+        ArgumentNullException.ThrowIfNull(abandonSession);
         if (IsHelpCommand(args)) return await WriteHelpAsync(output).ConfigureAwait(false);
         if (args is ["invoke", "--machine"])
             return await RunMachineAsync(dispatcher, input, output, machineOutputTimeout,
                 cancellationToken).ConfigureAwait(false);
+        if (IsSessionCommand(args))
+            return await RunMachineSessionAsync(dispatcher, input, output, machineOutputTimeout,
+                abandonSession, cancellationToken).ConfigureAwait(false);
         var json = args.Contains("--json", StringComparer.Ordinal);
         var positional = args.Where(a => a != "--json").ToArray();
         CommandRequest request;
@@ -303,30 +337,188 @@ internal static class CliApplication
         }, CancellationToken.None);
 
         var stream = new MachineProgress(frames, request);
-        CommandResult result;
+        var result = await ExecuteGuardedAsync(dispatcher, request, stream,
+            requestCancellation.Token).ConfigureAwait(false);
+        await stream.CompleteAsync(result).ConfigureAwait(false);
+        await frames.CompleteAsync().ConfigureAwait(false);
+        return ExitCode(result);
+    }
+
+    private static async Task<CommandResult> ExecuteGuardedAsync(ICommandDispatcher dispatcher,
+        CommandRequest request, IProgress<CommandProgress> progress, CancellationToken cancellationToken)
+    {
         try
         {
-            result = await dispatcher.ExecuteAsync(request, stream,
-                requestCancellation.Token).ConfigureAwait(false);
+            return await dispatcher.ExecuteAsync(request, progress, cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
-            result = new(CommandProtocol.Version, request.CapabilityId, request.CapabilityVersion,
+            return new(CommandProtocol.Version, request.CapabilityId, request.CapabilityVersion,
                 request.RequestId, request.CorrelationId, request.OperationId, false, null,
                 new(CommandErrorCode.Cancelled, "Operation cancelled."), [], []);
         }
 #pragma warning disable CA1031 // Keep exactly one sanitized terminal outcome on machine stdout.
         catch (Exception)
         {
-            result = new(CommandProtocol.Version, request.CapabilityId, request.CapabilityVersion,
+            return new(CommandProtocol.Version, request.CapabilityId, request.CapabilityVersion,
                 request.RequestId, request.CorrelationId, request.OperationId, false, null,
                 new(CommandErrorCode.InternalFailure, "The local operation failed. Consult protected local diagnostics."),
                 [], []);
         }
 #pragma warning restore CA1031
-        await stream.CompleteAsync(result).ConfigureAwait(false);
-        await frames.CompleteAsync().ConfigureAwait(false);
-        return ExitCode(result);
+    }
+
+    // Many requests over one process: each line is a request or the cancellation of one in flight.
+    private static async Task<int> RunMachineSessionAsync(ICommandDispatcher dispatcher, TextReader input,
+        TextWriter output, TimeSpan? machineOutputTimeout, Action abandon, CancellationToken cancellationToken)
+    {
+        var lines = new MachineInputLines(input);
+        // A session ends with its input; a caller that is slow to read is not gone, so a result waits for it.
+        var frames = new MachineFrameWriter(output, machineOutputTimeout ?? TimeSpan.FromDays(1));
+        await using var frameDisposal = frames.ConfigureAwait(false);
+        var version = typeof(CliApplication).Assembly.GetName().Version?.ToString() ?? "unknown";
+        await frames.WriteRequiredAsync(JsonSerializer.Serialize(new CommandStreamEvent("hello",
+            CommandProtocol.Version, Guid.Empty, Guid.Empty,
+            Product: "Igloo.Cli", ProductVersion: version), CommandProtocol.JsonOptions),
+            cancellationToken).ConfigureAwait(false);
+
+        var active = new ConcurrentDictionary<Guid, SessionRequest>();
+        try
+        {
+            while (await lines.ReadLineAsync(cancellationToken).ConfigureAwait(false) is { } line)
+            {
+                if (line.Length == 0) continue;
+                if (TryReadCancellation(line, out var cancelled))
+                {
+                    if (active.TryGetValue(cancelled, out var running)) running.Cancel();
+                    continue;
+                }
+                var request = JsonSerializer.Deserialize<CommandRequest>(line, CommandProtocol.JsonOptions)
+                    ?? throw new JsonException();
+                var entry = new SessionRequest(cancellationToken);
+                // A second request under an ID still in flight could not be told apart on the stream.
+                if (!active.TryAdd(request.RequestId, entry))
+                {
+                    entry.Dispose();
+                    break;
+                }
+                await frames.WriteRequiredAsync(JsonSerializer.Serialize(new CommandStreamEvent("accepted",
+                    CommandProtocol.Version, request.RequestId, request.CorrelationId),
+                    CommandProtocol.JsonOptions), cancellationToken).ConfigureAwait(false);
+                entry.Completion = Task.Run(async () =>
+                {
+                    var stream = new MachineProgress(frames, request);
+                    try
+                    {
+                        var result = await ExecuteGuardedAsync(dispatcher, request, stream,
+                            entry.Token).ConfigureAwait(false);
+                        try
+                        {
+                            await stream.CompleteAsync(result).ConfigureAwait(false);
+                        }
+                        catch (InvalidDataException)
+                        {
+                            // A result too large for one frame still has to end its request.
+                            await stream.CompleteAsync(new(CommandProtocol.Version, request.CapabilityId,
+                                request.CapabilityVersion, request.RequestId, request.CorrelationId,
+                                result.OperationId, false, null, new(CommandErrorCode.InternalFailure,
+                                    "The result exceeds the machine frame size."), [], [])).ConfigureAwait(false);
+                        }
+                    }
+                    catch (Exception ex) when (ex is IOException or OperationCanceledException or
+                        ChannelClosedException or InvalidOperationException or InvalidDataException)
+                    {
+                        // The output is gone; the input closes with it and ends the session.
+                    }
+                    finally
+                    {
+                        active.TryRemove(request.RequestId, out _);
+                        entry.Dispose();
+                    }
+                }, CancellationToken.None);
+            }
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidDataException or DecoderFallbackException
+            or IOException or ChannelClosedException)
+        {
+            // A line that is neither a request nor a cancellation, or a broken stream, ends the session like closed input.
+        }
+
+        // The caller is gone. Work in flight ends here, as it did when the caller ran it in its own process.
+        if (!active.IsEmpty) abandon();
+        var remaining = active.Values.ToArray();
+        foreach (var running in remaining) running.Cancel();
+        await Task.WhenAll(remaining.Select(running => running.Completion)).ConfigureAwait(false);
+        try
+        {
+            await frames.CompleteAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or TimeoutException or OperationCanceledException
+            or ChannelClosedException) { } // Nobody reads the output any more.
+        return 0;
+    }
+
+    internal static bool TryReadCancellation(string control, out Guid requestId)
+    {
+        requestId = Guid.Empty;
+        // A cancellation is one short object; a request is not.
+        if (control.Length > 256) return false;
+        try
+        {
+            using var document = JsonDocument.Parse(control, new JsonDocumentOptions { MaxDepth = 8 });
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return false;
+            var count = 0;
+            var isCancel = false;
+            Guid? named = null;
+            foreach (var property in root.EnumerateObject())
+            {
+                if (++count > 2) return false;
+                if (property.NameEquals("type") && property.Value.ValueKind == JsonValueKind.String)
+                    isCancel = property.Value.GetString() == "cancel";
+                else if (property.NameEquals("requestId") &&
+                         property.Value.ValueKind == JsonValueKind.String &&
+                         property.Value.TryGetGuid(out var actual))
+                    named = actual;
+                else return false;
+            }
+            if (count != 2 || !isCancel || named is null) return false;
+            requestId = named.Value;
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private sealed class SessionRequest(CancellationToken sessionToken) : IDisposable
+    {
+        private readonly CancellationTokenSource _cancellation =
+            CancellationTokenSource.CreateLinkedTokenSource(sessionToken);
+        private readonly object _gate = new();
+        private bool _disposed;
+
+        internal CancellationToken Token => _cancellation.Token;
+        internal Task Completion { get; set; } = Task.CompletedTask;
+
+        internal void Cancel()
+        {
+            lock (_gate)
+            {
+                if (!_disposed) _cancellation.Cancel();
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (_gate)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                _cancellation.Dispose();
+            }
+        }
     }
 
     internal static bool IsMatchingCancellation(string control, Guid requestId)

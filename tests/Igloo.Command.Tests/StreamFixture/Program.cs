@@ -5,6 +5,27 @@ using Igloo.Core.Plugins;
 using Igloo.Core.Runtime;
 using Microsoft.Extensions.Logging.Abstractions;
 
+// Starts a line-reading program the way the backend starts its tools, with or without the product's detachment.
+if (args is ["--handle-probe", var mode])
+{
+    var (probeInput, probeOutput, _) = mode == "detached"
+        ? Igloo.Cli.ProtocolHandles.Detach() : (Console.In, Console.Out, Console.Error);
+    using var child = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+        Path.Join(Environment.SystemDirectory, "cmd.exe"), "/d /v:on /c \"set /p line= & echo child:!line!\"")
+    {
+        UseShellExecute = false,
+        CreateNoWindow = true,
+        RedirectStandardOutput = true,
+        RedirectStandardError = true,
+    })!;
+    var said = await child.StandardOutput.ReadToEndAsync();
+    await child.WaitForExitAsync();
+    await probeOutput.WriteLineAsync(said.Trim());
+    await probeOutput.WriteLineAsync("parent:" + await probeInput.ReadLineAsync());
+    await probeOutput.FlushAsync();
+    return 0;
+}
+
 // An isolated process fixture for the real CLI client reader. It does not
 // register capabilities in the product executable or perform native effects.
 await WriteAsync(new CommandStreamEvent("hello", CommandProtocol.Version,

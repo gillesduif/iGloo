@@ -257,7 +257,8 @@ public sealed class CliCommandClient
             System.ComponentModel.Win32Exception) { } // Exit or access raced the targeted request.
     }
 
-    private static byte[] HashPackage(string executablePath)
+    // Without contents it still walks the package and refuses a redirected path or an oversized file set.
+    internal static byte[] HashPackage(string executablePath, bool readContents = true)
     {
         try
         {
@@ -303,6 +304,11 @@ public sealed class CliCommandClient
                                 .Replace('\\', '/');
                         hash.AppendData(Encoding.UTF8.GetBytes(relative));
                         hash.AppendData([0]);
+                        if (!readContents)
+                        {
+                            hash.AppendData(BitConverter.GetBytes(file.Length));
+                            continue;
+                        }
                         using var stream = new FileStream(file.FullName, FileMode.Open,
                             FileAccess.Read, FileShare.Read);
                         hash.AppendData(SHA256.HashData(stream));
@@ -453,7 +459,7 @@ public sealed class CliCommandClient
         }
     }
 
-    private static CommandStreamEvent ParseFrame(string? line)
+    internal static CommandStreamEvent ParseFrame(string? line)
     {
         if (line is null || line.Length > 4 * 1024 * 1024) throw BadStream();
         try
@@ -464,7 +470,7 @@ public sealed class CliCommandClient
         catch (JsonException) { throw BadStream(); }
     }
 
-    private static void ValidateHello(CommandStreamEvent frame)
+    internal static void ValidateHello(CommandStreamEvent frame)
     {
         if (frame.ProtocolVersion != CommandProtocol.Version)
             throw new CliTransportException(CliTransportError.IncompatibleProtocol,
@@ -476,6 +482,6 @@ public sealed class CliCommandClient
             throw BadStream();
     }
 
-    private static CliTransportException BadStream() => new(CliTransportError.MalformedStream,
+    internal static CliTransportException BadStream() => new(CliTransportError.MalformedStream,
         "The CLI machine stream is malformed or incomplete.");
 }
