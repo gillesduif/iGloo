@@ -36,7 +36,7 @@ public static class IglooHost
         => AddBackend(services, includeIsoAcquisition, preserveWindows: true);
 
     private static IServiceCollection AddBackend(IServiceCollection services,
-        bool includeIsoAcquisition, bool preserveWindows)
+        bool includeIsoAcquisition, bool preserveWindows, bool communityGateway = false)
     {
         ArgumentNullException.ThrowIfNull(services);
         services.AddHttpClient("iso", client =>
@@ -153,11 +153,31 @@ public static class IglooHost
                     sp.GetRequiredService<IsoAcquisitionCoordinator>(), journal,
                     sp.GetRequiredService<FileArtifactRegistry>(), artifactMode: true));
             }
+            if (communityGateway)
+                additional.AddRange(CommunityGateway.CreateHandlers(
+                    sp.GetRequiredService<IProviderCatalog>(), sp.GetRequiredService<IProviderCompatibility>(),
+                    sp.GetRequiredService<IPreflightWorkflow>(), sp.GetRequiredService<IUserProfileInspection>(),
+                    sp.GetRequiredService<IMigrationStagingWorkflow>(),
+                    sp.GetRequiredService<IInstallationPreparation>(),
+                    sp.GetRequiredService<IWindowsMaintenance>(), sp.GetRequiredService<IUsbPreparation>()));
             return new CommandDispatcher(sp.GetRequiredService<IPreflightChecker>(),
                 sp.GetRequiredService<DistroLoader>(), sp.GetRequiredService<DistroRegistry>(), additional,
                 sp.GetRequiredService<IAdvisoryPlanJournal>());
         });
         return services;
+    }
+
+    /// <summary>The backend of the Community wizard, hosted by the CLI process that serves its session.</summary>
+    public static async Task<ILocalBackend> CreateCommunityAsync(string distrosDirectory,
+        CancellationToken cancellationToken = default)
+    {
+        var services = new ServiceCollection();
+        var logs = Path.Join(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "Igloo", "logs");
+        services.AddLogging(logging => logging.SetMinimumLevel(LogLevel.Debug)
+            .AddProvider(new BackendLogFileProvider(logs)));
+        AddBackend(services, includeIsoAcquisition: true, preserveWindows: true, communityGateway: true);
+        return await BuildAsync(services, distrosDirectory, cancellationToken).ConfigureAwait(false);
     }
 
     public static async Task<ILocalBackend> CreateAsync(string distrosDirectory,
@@ -176,6 +196,12 @@ public static class IglooHost
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddLocalBackend(includeIsoAcquisition);
+        return await BuildAsync(services, distrosDirectory, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<ILocalBackend> BuildAsync(ServiceCollection services, string distrosDirectory,
+        CancellationToken cancellationToken)
+    {
         var provider = services.BuildServiceProvider();
         try
         {
