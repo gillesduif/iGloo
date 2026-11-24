@@ -48,15 +48,65 @@ public sealed class IsoAcquireHandler(DistroLoader loader, IsoAcquisitionCoordin
         {
             throw new OperationJournalUnavailableException("ISO operation journal lookup failed.", ex);
         }
-        if (prior.Any(record => record.State is not (LocalOperationState.Completed
-                or LocalOperationState.Failed or LocalOperationState.Cancelled)))
-            throw new OperationJournalUnavailableException(
-                "An earlier ISO operation needs a status review before retrying.");
+        var unfinished = prior.Where(IsUnfinished).ToArray();
+        if (unfinished.Length > 0)
+            await EndAbandonedAsync(distro.Id, unfinished).ConfigureAwait(false);
         await journal.CreateAsync(request, targetHash, cancellationToken).ConfigureAwait(false);
     }
 
     internal static string TargetIdentityHash(string distroId) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("iso:" + distroId)));
+
+    internal static bool IsUnfinished(LocalOperationRecord record) => record.State is not
+        (LocalOperationState.Completed or LocalOperationState.Failed or LocalOperationState.Cancelled);
+
+    // The process that works on an image holds its lease, so a free lease means nobody does.
+    internal static async Task<bool> IsImageUnownedAsync(string distroId)
+    {
+        try
+        {
+            using var lease = await ResourceLock.AcquireAsync("iso:" + distroId).ConfigureAwait(false);
+            return true;
+        }
+        catch (ResourceBusyException)
+        {
+            return false;
+        }
+    }
+
+    // Ends the operations no process works on any more; with a holder of the lease the stop stays.
+    private async Task EndAbandonedAsync(string distroId, LocalOperationRecord[] unfinished)
+    {
+        const string review = "An earlier ISO operation needs a status review before retrying.";
+        if (unfinished.Any(record => record.State == LocalOperationState.RecoveryRequired))
+            throw new OperationJournalUnavailableException(review);
+        IDisposable imageLease;
+        try
+        {
+            imageLease = await ResourceLock.AcquireAsync("iso:" + distroId).ConfigureAwait(false);
+        }
+        catch (ResourceBusyException ex)
+        {
+            throw new OperationJournalUnavailableException(review, ex);
+        }
+        using (imageLease)
+        {
+            foreach (var record in unfinished)
+            {
+                try
+                {
+                    await journal!.TransitionAsync(record.OperationId, LocalOperationState.Failed,
+                        "iso.abandoned", failureCode: "IsoOperationAbandoned",
+                        cancellationToken: CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    throw new OperationJournalUnavailableException(
+                        "An abandoned ISO operation could not be ended.", ex);
+                }
+            }
+        }
+    }
 
     public async Task<object> ExecuteAsync(CommandRequest request, IProgress<CommandProgress>? progress,
         CancellationToken cancellationToken)
@@ -247,10 +297,14 @@ public sealed class IsoOperationsHandler(DistroLoader loader, IOperationJournal 
         var artifacts = await journal.FindAsync("artifact.acquire",
             IsoAcquireHandler.TargetIdentityHash(distro.Id), cancellationToken)
             .ConfigureAwait(false);
-        return new IsoOperations(distro.Id, iso.Concat(artifacts)
-            .OrderByDescending(record => record.CreatedAt).Where(record => record.State is not
-            (LocalOperationState.Completed or LocalOperationState.Failed or
-             LocalOperationState.Cancelled)).Select(record => new OperationStatus(
+        var unfinished = iso.Concat(artifacts).OrderByDescending(record => record.CreatedAt)
+            .Where(IsoAcquireHandler.IsUnfinished).ToArray();
+        // Without a holder of the image lease no process works on these; the next acquisition ends them.
+        if (unfinished.Length > 0 &&
+            await IsoAcquireHandler.IsImageUnownedAsync(distro.Id).ConfigureAwait(false))
+            unfinished = unfinished.Where(record =>
+                record.State == LocalOperationState.RecoveryRequired).ToArray();
+        return new IsoOperations(distro.Id, unfinished.Select(record => new OperationStatus(
             record.OperationId, record.CapabilityId, record.State.ToString(),
             record.CreatedAt, record.UpdatedAt, record.CurrentStage,
             record.EvidenceCodes, record.FailureCode, record.ContinuationCode)).ToArray());

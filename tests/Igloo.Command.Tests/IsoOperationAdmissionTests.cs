@@ -304,24 +304,30 @@ public sealed class IsoOperationAdmissionTests
                         CommandProtocol.JsonOptions),
                 }, null, CancellationToken.None));
 
-            var recovered = await LookUp("fedora-kde");
-            Assert.Equal("fedora-kde", recovered.DistroId);
-            var operation = Assert.Single(recovered.Operations);
-            Assert.Equal(request.OperationId, operation.OperationId);
-            Assert.Equal("Running", operation.State);
-            Assert.Empty((await LookUp("debian")).Operations);
-            await Assert.ThrowsAsync<KeyNotFoundException>(() => LookUp("missing-provider"));
-
             var acquisition = new RecordingAcquisition();
-            var blocked = await Dispatcher(reopened, acquisition).ExecuteAsync(Request() with
+            // The held image lease stands for the process that still works on the operation.
+            using (await ResourceLock.AcquireAsync("iso:fedora-kde"))
             {
-                OperationId = Guid.NewGuid(),
-            });
-            Assert.False(blocked.Succeeded);
-            Assert.Equal(CommandErrorCode.RecoveryRequired, blocked.Error!.Code);
-            Assert.Null(blocked.OperationId);
-            Assert.Equal(0, acquisition.Calls);
-            Assert.Single((await LookUp("fedora-kde")).Operations);
+                var recovered = await LookUp("fedora-kde");
+                Assert.Equal("fedora-kde", recovered.DistroId);
+                var operation = Assert.Single(recovered.Operations);
+                Assert.Equal(request.OperationId, operation.OperationId);
+                Assert.Equal("Running", operation.State);
+                Assert.Empty((await LookUp("debian")).Operations);
+                await Assert.ThrowsAsync<KeyNotFoundException>(() => LookUp("missing-provider"));
+
+                var blocked = await Dispatcher(reopened, acquisition).ExecuteAsync(Request() with
+                {
+                    OperationId = Guid.NewGuid(),
+                });
+                Assert.False(blocked.Succeeded);
+                Assert.Equal(CommandErrorCode.RecoveryRequired, blocked.Error!.Code);
+                Assert.Null(blocked.OperationId);
+                Assert.Equal(0, acquisition.Calls);
+                Assert.Single((await LookUp("fedora-kde")).Operations);
+                Assert.Equal(LocalOperationState.Running,
+                    (await reopened.ReadAsync(request.OperationId.Value))!.State);
+            }
 
             await reopened.TransitionAsync(request.OperationId.Value,
                 LocalOperationState.Cancelled, "iso.cancelled", failureCode: "Cancelled");
@@ -336,11 +342,120 @@ public sealed class IsoOperationAdmissionTests
             };
             await reopened.CreateAsync(artifactRequest,
                 IsoAcquireHandler.TargetIdentityHash("fedora-kde"));
-            var artifact = Assert.Single((await LookUp("fedora-kde")).Operations);
-            Assert.Equal("artifact.acquire", artifact.CapabilityId);
-            var overlapping = await Dispatcher(reopened, acquisition).ExecuteAsync(Request());
-            Assert.Equal(CommandErrorCode.RecoveryRequired, overlapping.Error!.Code);
+            using (await ResourceLock.AcquireAsync("iso:fedora-kde"))
+            {
+                var artifact = Assert.Single((await LookUp("fedora-kde")).Operations);
+                Assert.Equal("artifact.acquire", artifact.CapabilityId);
+                var overlapping = await Dispatcher(reopened, acquisition).ExecuteAsync(Request());
+                Assert.Equal(CommandErrorCode.RecoveryRequired, overlapping.Error!.Code);
+                Assert.Equal(1, acquisition.Calls);
+            }
+        }
+        finally
+        {
+            DeleteFixture(directory);
+        }
+    }
+
+    [Theory]
+    [InlineData("iso.acquire", false)]
+    [InlineData("iso.acquire", true)]
+    [InlineData("artifact.acquire", true)]
+    public async Task AnUnfinishedOperationThatNoProcessOwnsIsEndedAndTheNextAcquisitionRuns(
+        string capabilityId, bool reachedRunning)
+    {
+        var directory = Path.Join(Path.GetTempPath(), "igloo-iso-operation-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var journal = new FileOperationJournal(directory);
+            var abandoned = Request() with { CapabilityId = capabilityId, OperationId = Guid.NewGuid() };
+            await journal.CreateAsync(abandoned, IsoAcquireHandler.TargetIdentityHash("fedora-kde"));
+            if (reachedRunning)
+                await journal.TransitionAsync(abandoned.OperationId!.Value,
+                    LocalOperationState.Running, "iso.acquiring");
+            var reopened = new FileOperationJournal(directory);
+            var loader = new DistroLoader(NullLogger<DistroLoader>.Instance);
+            loader.Load(Path.Join(RepositoryRoot(), "distros"));
+
+            var listed = Assert.IsType<IsoOperations>(await new IsoOperationsHandler(loader, reopened)
+                .ExecuteAsync(Request() with { CapabilityId = "iso.operations" }, null,
+                    CancellationToken.None));
+            Assert.Empty(listed.Operations);
+            Assert.Equal(reachedRunning ? LocalOperationState.Running : LocalOperationState.Accepted,
+                (await reopened.ReadAsync(abandoned.OperationId!.Value))!.State);
+
+            var acquisition = new RecordingAcquisition();
+            var result = await Dispatcher(reopened, acquisition).ExecuteAsync(Request());
+
+            Assert.True(result.Succeeded);
             Assert.Equal(1, acquisition.Calls);
+            var ended = await reopened.ReadAsync(abandoned.OperationId.Value);
+            Assert.Equal(LocalOperationState.Failed, ended!.State);
+            Assert.Equal("iso.abandoned", ended.CurrentStage);
+            Assert.Equal("IsoOperationAbandoned", ended.FailureCode);
+            Assert.Equal(LocalOperationState.Completed,
+                (await reopened.ReadAsync(result.OperationId!.Value))!.State);
+        }
+        finally
+        {
+            DeleteFixture(directory);
+        }
+    }
+
+    [Fact]
+    public async Task AnAbandonedOperationThatCannotBeEndedKeepsTheStop()
+    {
+        var directory = Path.Join(Path.GetTempPath(), "igloo-iso-operation-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var journal = new FileOperationJournal(directory);
+            var abandoned = Request() with { OperationId = Guid.NewGuid() };
+            await journal.CreateAsync(abandoned, IsoAcquireHandler.TargetIdentityHash("fedora-kde"));
+            await journal.TransitionAsync(abandoned.OperationId!.Value,
+                LocalOperationState.Running, "iso.acquiring");
+            var acquisition = new RecordingAcquisition();
+
+            var result = await Dispatcher(new ReadOnlyJournal(journal), acquisition)
+                .ExecuteAsync(Request() with { OperationId = Guid.NewGuid() });
+
+            Assert.False(result.Succeeded);
+            Assert.Equal(CommandErrorCode.RecoveryRequired, result.Error!.Code);
+            Assert.Null(result.OperationId);
+            Assert.Equal(0, acquisition.Calls);
+            Assert.Equal(LocalOperationState.Running,
+                (await journal.ReadAsync(abandoned.OperationId.Value))!.State);
+        }
+        finally
+        {
+            DeleteFixture(directory);
+        }
+    }
+
+    [Fact]
+    public async Task AnOperationThatNeedsRecoveryIsNeverEndedAsAbandoned()
+    {
+        var directory = Path.Join(Path.GetTempPath(), "igloo-iso-operation-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var journal = new FileOperationJournal(directory);
+            var unclear = Request() with { OperationId = Guid.NewGuid() };
+            await journal.CreateAsync(unclear, IsoAcquireHandler.TargetIdentityHash("fedora-kde"));
+            await journal.TransitionAsync(unclear.OperationId!.Value,
+                LocalOperationState.RecoveryRequired, "iso.unclear");
+            var loader = new DistroLoader(NullLogger<DistroLoader>.Instance);
+            loader.Load(Path.Join(RepositoryRoot(), "distros"));
+            var acquisition = new RecordingAcquisition();
+
+            var listed = Assert.IsType<IsoOperations>(await new IsoOperationsHandler(loader, journal)
+                .ExecuteAsync(Request() with { CapabilityId = "iso.operations" }, null,
+                    CancellationToken.None));
+            var result = await Dispatcher(journal, acquisition).ExecuteAsync(Request());
+
+            Assert.Equal(unclear.OperationId, Assert.Single(listed.Operations).OperationId);
+            Assert.Equal(CommandErrorCode.RecoveryRequired, result.Error!.Code);
+            Assert.Equal(0, acquisition.Calls);
+            Assert.Equal(LocalOperationState.RecoveryRequired,
+                (await journal.ReadAsync(unclear.OperationId.Value))!.State);
         }
         finally
         {
@@ -496,6 +611,26 @@ public sealed class IsoOperationAdmissionTests
                 LocalOperationState.Cancelled
                 ? Task.FromException(new IOException("fixture journal terminal failure"))
                 : Task.CompletedTask;
+    }
+
+    // Reads the real journal and refuses every write, as an unwritable journal folder does.
+    private sealed class ReadOnlyJournal(IOperationJournal inner) : IOperationJournal
+    {
+        public Task<LocalOperationRecord?> ReadAsync(Guid operationId,
+            CancellationToken cancellationToken = default) => inner.ReadAsync(operationId, cancellationToken);
+
+        public Task<IReadOnlyList<LocalOperationRecord>> FindAsync(string capabilityId,
+            string targetIdentityHash, CancellationToken cancellationToken = default) =>
+            inner.FindAsync(capabilityId, targetIdentityHash, cancellationToken);
+
+        public Task CreateAsync(CommandRequest request, string targetIdentityHash,
+            CancellationToken cancellationToken = default) =>
+            Task.FromException(new IOException("fixture journal is read-only"));
+
+        public Task TransitionAsync(Guid operationId, LocalOperationState state, string stage,
+            IReadOnlyList<string>? evidenceCodes = null, string? failureCode = null,
+            string? continuationCode = null, CancellationToken cancellationToken = default) =>
+            Task.FromException(new IOException("fixture journal is read-only"));
     }
 
     private sealed class UnusedPreflight : IPreflightChecker
