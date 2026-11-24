@@ -12,7 +12,6 @@ using Igloo.Core.Host;
 using Igloo.Core.Runtime;
 using Igloo.Core.Safety;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Serilog;
 
@@ -88,7 +87,11 @@ public partial class IglooApp : Application
         if (_host is not null)
         {
             await _host.StopAsync();
-            _host.Dispose();
+            // Asynchronously: closing the CLI session waits for its process.
+            if (_host is IAsyncDisposable asyncHost)
+                await asyncHost.DisposeAsync();
+            else
+                _host.Dispose();
         }
         Log.CloseAndFlush();
         base.OnExit(e);
@@ -110,16 +113,27 @@ public partial class IglooApp : Application
             .Build();
 
     [SupportedOSPlatform("windows")]
-    private static void RegisterServices(IServiceCollection services)
+    internal static void RegisterServices(IServiceCollection services)
     {
-        services.AddCommunityBackend();
+        // The wizard hosts no backend: each of these sends its calls to the packaged CLI's session.
+        services.AddSingleton(_ => new CliSessionTransport(AppContext.BaseDirectory));
+        services.AddSingleton<ICommunityTransport>(sp => sp.GetRequiredService<CliSessionTransport>());
+        services.AddSingleton<CommunityBackendClient>();
+        services.AddSingleton<CliProviderCatalog>();
+        services.AddSingleton<IBackendCatalog>(sp => sp.GetRequiredService<CliProviderCatalog>());
+        services.AddSingleton<IProviderCatalog>(sp => sp.GetRequiredService<CliProviderCatalog>());
+        services.AddSingleton<IProviderCompatibility, CliProviderCompatibility>();
+        services.AddSingleton<IPreflightWorkflow, CliPreflightWorkflow>();
+        services.AddSingleton<IUserProfileInspection, CliUserProfileInspection>();
+        services.AddSingleton<IMigrationStagingWorkflow, CliMigrationStagingWorkflow>();
+        services.AddSingleton<IInstallationPreparation, CliInstallationPreparation>();
+        services.AddSingleton<IWindowsMaintenance, CliWindowsMaintenance>();
+        services.AddSingleton<IUsbPreparation, CliUsbPreparation>();
         // Created on first use and off the UI thread: the client hashes its whole package.
         services.AddSingleton(_ => new Lazy<CliCommandClient>(() => CliCommandClient.ForApplication(
             AppContext.BaseDirectory, TimeSpan.FromHours(3))));
-        services.Replace(ServiceDescriptor.Singleton<IIsoWorkflow>(sp => new CliIsoWorkflow(
-            sp.GetRequiredService<Lazy<CliCommandClient>>())));
-        services.AddSingleton<ICommunityReviewedInstallationWorkflow,
-            CliReviewedInstallationWorkflow>();
+        services.AddSingleton<IIsoWorkflow>(sp => new CliIsoWorkflow(
+            sp.GetRequiredService<Lazy<CliCommandClient>>()));
 
         // ViewModels - singletons so wizard state is preserved when navigating back
         services.AddSingleton<WelcomeViewModel>();
