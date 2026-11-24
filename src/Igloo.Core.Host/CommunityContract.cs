@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
 using System.ComponentModel;
+using System.Management;
 using System.Runtime.ExceptionServices;
+using System.Runtime.InteropServices;
 using System.Security;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -213,6 +215,9 @@ public sealed record CommunityFailure(IReadOnlyList<string> Types, string Messag
         "System.ComponentModel.Win32Exception" => NativeErrorCode is { } code
             ? new Win32Exception(code, Message)
             : With(m => new Win32Exception(m), (m, i) => new Win32Exception(m, i), inner),
+        "System.Management.ManagementException" =>
+            With(m => new ManagementException(m), (m, i) => new ManagementException(m, i), inner),
+        "System.Runtime.InteropServices.COMException" => new CommunityRemoteComException(Message, HResult),
         "System.IO.FileNotFoundException" => new FileNotFoundException(Message, inner),
         "System.IO.DirectoryNotFoundException" => new DirectoryNotFoundException(Message, inner),
         "System.IO.DriveNotFoundException" => new DriveNotFoundException(Message, inner),
@@ -247,6 +252,15 @@ public sealed record CommunityFailure(IReadOnlyList<string> Types, string Messag
 
     private Exception With(Func<string, Exception> plain, Func<string, Exception, Exception> withInner,
         Exception? inner) => inner is null ? plain(Message) : withInner(Message, inner);
+}
+
+/// <summary>A COM failure the backend raised; the runtime reserves the base type for its own use, callers catch it by that base.</summary>
+public sealed class CommunityRemoteComException : COMException
+{
+    public CommunityRemoteComException() { }
+    public CommunityRemoteComException(string message) : base(message) { }
+    public CommunityRemoteComException(string message, Exception innerException) : base(message, innerException) { }
+    public CommunityRemoteComException(string message, int errorCode) : base(message, errorCode) { }
 }
 
 /// <summary>A backend failure of a type this side cannot construct; it is none of the types a caller handles by name.</summary>

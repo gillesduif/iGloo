@@ -263,11 +263,28 @@ public sealed class CommunityBackendTests
         { new UnauthorizedAccessException("Access is denied."), typeof(UnauthorizedAccessException) },
         { new FileNotFoundException("grubx64.efi was not found."), typeof(FileNotFoundException) },
         { new VolumeSnapshotUnavailableException("No snapshot."), typeof(VolumeSnapshotUnavailableException) },
+        { new System.Management.ManagementException("Provider failure."), typeof(System.Management.ManagementException) },
+        { new OverflowException("The size does not fit."), typeof(OverflowException) },
         // A type this side does not know keeps the nearest one it does.
         { new UnknownIoFailure("The device is not ready."), typeof(IOException) },
         // One with no such ancestor is none of the types a view model names.
         { new UnknownFailure("Something else."), typeof(CommunityRemoteException) },
     };
+
+    [Fact]
+    public async Task A_com_failure_is_still_caught_as_one_and_keeps_its_code()
+    {
+        // The Target Disk page names this type in its catch clause, and a failed storage query raises it.
+        var backend = new Backend
+        {
+            Fakes = { Throw = System.Runtime.InteropServices.Marshal.GetExceptionForHR(unchecked((int)0x80041001)) },
+        };
+
+        var raised = await Record.ExceptionAsync(() => backend.Installation.RegisterBootEntryAsync(null));
+
+        raised.Should().BeAssignableTo<System.Runtime.InteropServices.COMException>()
+            .Which.HResult.Should().Be(unchecked((int)0x80041001));
+    }
 
     [Fact]
     public async Task A_windows_error_keeps_its_code_and_the_backend_stack()
