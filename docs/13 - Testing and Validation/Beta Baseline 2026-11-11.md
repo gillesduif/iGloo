@@ -632,6 +632,8 @@ Evidence: two screenshots by the owner. No wizard log of this attempt was handed
 
 **The r37 package (`09705bc`).** `artifacts\r37-09705bc\` and `artifacts\r37-09705bc.iso` in the main checkout. The published `iGloo.dll` holds `CliSessionTransport` and `LogTailMerge`, `cli\Igloo.Cli.dll` holds `ProtocolHandles` and `RunMachineSessionAsync`, and `cli\Igloo.Core.Host.dll` holds `CommunityGateway`. Observed on the host with the published files (L2): a program outside the repository opened the `community` session of `publish\cli\Igloo.Cli.exe` three times and sent the catalogue request and nothing else. The session was open after 234 to 338 ms and the catalogue answered after 265 to 378 ms. No CLI process was left afterwards, and the backend's lines were in `igloo-cli-20261124.log` in the wizard's line format.
 
+**Reported by the owner, 24 Nov.** While testing r37 in the VM the owner wrote that Debian already started ("ik zie debian alvast al booten"). No evidence folder of an r37 run had been delivered when this was written, so it is his report and not L3.
+
 ## Read in source, not changed
 
 - **Browser locks (B-03).** `CopyLockedChromiumDatabase` covers `SQLITE_BUSY`/`SQLITE_LOCKED`. A database Windows refuses to open (`SQLITE_CANTOPEN` → `BrowserInUse` in `LoginDataReader.ReadConnectionWithoutSharedMemory`), a non-database profile file held open for writing (`CopyFileAsync` opens the source with `FileShare.Read`) and Firefox profile files in the same position still raise `BrowserProfileStagingException`, which removes the generation and ends staging. Whether a running Edge or Chrome produces these today is not verified.
