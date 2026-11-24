@@ -79,6 +79,71 @@ public sealed class CliProcessBoundaryTests
     }
 
     [Fact]
+    public async Task A_session_whose_stream_breaks_ends_its_process()
+    {
+        var token = "g" + SessionToken();
+        await using var session = await CliCommandSession.StartAsync(StreamFixtureExecutable(), token);
+
+        var failure = await Assert.ThrowsAsync<CliTransportException>(() =>
+            session.ExecuteAsync(CliCommandClient.Request("system.version", new { })));
+
+        Assert.Equal(CliTransportError.MalformedStream, failure.Code);
+        Assert.False(session.IsOpen);
+        // Nothing reads the process any more, so it may not go on working.
+        Assert.True(await FixtureEndedAsync(token));
+    }
+
+    [Fact]
+    public async Task Closing_a_session_ends_a_process_that_ignores_its_closed_input()
+    {
+        var token = "h" + SessionToken();
+        var session = await CliCommandSession.StartAsync(StreamFixtureExecutable(), token);
+
+        await session.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(30));
+
+        Assert.True(await FixtureEndedAsync(token));
+    }
+
+    [Fact]
+    public async Task A_pinned_session_starts_only_on_the_package_it_was_pinned_to()
+    {
+        var identity = CliCommandClient.HashPackage(Executable());
+        await using (var same = await CliCommandSession.StartAsync(Executable(), null, identity))
+            Assert.True(same.IsOpen);
+
+        var other = (byte[])identity.Clone();
+        other[0] ^= 0xFF;
+        var refused = await Assert.ThrowsAsync<CliTransportException>(() =>
+            CliCommandSession.StartAsync(Executable(), null, other));
+        Assert.Equal(CliTransportError.IdentityMismatch, refused.Code);
+    }
+
+    private static string SessionToken() => string.Create(12, 0, static (letters, _) =>
+    {
+        for (var index = 0; index < letters.Length; index++)
+            letters[index] = (char)('a' + System.Security.Cryptography.RandomNumberGenerator.GetInt32(26));
+    });
+
+    // The fixture holds this file open for as long as it lives.
+    private static async Task<bool> FixtureEndedAsync(string token)
+    {
+        var held = Path.Join(Path.GetTempPath(), "igloo-session-fixture-" + token + ".lock");
+        for (var attempt = 0; attempt < 150; attempt++)
+        {
+            try
+            {
+                File.Delete(held);
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                await Task.Delay(100);
+            }
+        }
+        return false;
+    }
+
+    [Fact]
     public void BuiltCliCarriesTheProviderFirstBootPayload()
     {
         var cliDistros = Path.Join(Path.GetDirectoryName(Executable())!, "distros");

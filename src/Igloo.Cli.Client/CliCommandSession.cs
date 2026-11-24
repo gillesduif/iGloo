@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Igloo.Command.Contracts;
@@ -24,31 +25,46 @@ public sealed class CliCommandSession : IAsyncDisposable
         _channel = channel;
         _lifetime = lifetime;
         _stderrDrain = stderrDrain;
+        // A process whose output nobody reads any more must not go on working unobserved.
+        _ = channel.Ended.ContinueWith(static (_, state) => Terminate((Process)state!), process,
+            CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
 
     /// <summary>False once the process ended or its stream broke; a caller starts a new session then.</summary>
     public bool IsOpen => _channel.IsOpen;
 
+    /// <summary>The content hash of the CLI package beside an application, to pin a later session to it.</summary>
+    public static byte[] ReadApplicationPackageIdentity(string applicationDirectory) =>
+        CliCommandClient.HashPackage(CliExecutableLocator.Validate(PackagedExecutable(applicationDirectory)));
+
     public static Task<CliCommandSession> StartForApplicationAsync(string applicationDirectory,
-        string? profile = null, CancellationToken cancellationToken = default)
+        string? profile = null, ReadOnlyMemory<byte> pinnedPackage = default,
+        CancellationToken cancellationToken = default) =>
+        StartAsync(PackagedExecutable(applicationDirectory), profile, pinnedPackage, cancellationToken);
+
+    // First-party frontends never resolve a repository build or a root-level executable.
+    private static string PackagedExecutable(string applicationDirectory)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(applicationDirectory);
-        // First-party frontends never resolve a repository build or a root-level executable.
-        return StartAsync(Path.Join(Path.GetFullPath(applicationDirectory), "cli",
-            CliExecutableLocator.ExecutableName), profile, cancellationToken);
+        return Path.Join(Path.GetFullPath(applicationDirectory), "cli", CliExecutableLocator.ExecutableName);
     }
 
+    /// <param name="pinnedPackage">When given, the package must still have this content hash, or the start is refused.</param>
     public static async Task<CliCommandSession> StartAsync(string executablePath,
-        string? profile = null, CancellationToken cancellationToken = default)
+        string? profile = null, ReadOnlyMemory<byte> pinnedPackage = default,
+        CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(executablePath);
         if (profile is not null && (profile.Length is 0 or > 32 || !profile.All(char.IsAsciiLetterLower)))
             throw new ArgumentException("The session profile is one lowercase word.", nameof(profile));
-        // Only the layout is checked, off the caller's thread: no later launch compares a content hash.
+        // Off the caller's thread: both checks walk every packaged file, the pinned one reads them too.
         var executable = await Task.Run(() =>
         {
             var validated = CliExecutableLocator.Validate(executablePath);
-            _ = CliCommandClient.HashPackage(validated, readContents: false);
+            var identity = CliCommandClient.HashPackage(validated, readContents: !pinnedPackage.IsEmpty);
+            if (!pinnedPackage.IsEmpty && !CryptographicOperations.FixedTimeEquals(identity, pinnedPackage.Span))
+                throw new CliTransportException(CliTransportError.IdentityMismatch,
+                    "The packaged CLI files changed after the first session.");
             return validated;
         }, cancellationToken).ConfigureAwait(false);
 
@@ -93,6 +109,7 @@ public sealed class CliCommandSession : IAsyncDisposable
         }
         catch
         {
+            // Ended first: the reader below only returns once the output has closed.
             Terminate(process);
             await lifetime.CancelAsync().ConfigureAwait(false);
             await channel.DisposeAsync().ConfigureAwait(false);
@@ -114,7 +131,7 @@ public sealed class CliCommandSession : IAsyncDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         // Closing the input is the request to end; the CLI exits on it.
-        await _channel.DisposeAsync().ConfigureAwait(false);
+        await _channel.CloseInputAsync().ConfigureAwait(false);
         using (var grace = new CancellationTokenSource(ExitGrace))
         {
             try
@@ -123,7 +140,9 @@ public sealed class CliCommandSession : IAsyncDisposable
             }
             catch (OperationCanceledException) { } // Ended below.
         }
+        // Before the reader is awaited: a read on the process's pipe only returns when the pipe closes.
         Terminate(_process);
+        await _channel.DisposeAsync().ConfigureAwait(false);
         await _lifetime.CancelAsync().ConfigureAwait(false);
         try
         {
@@ -140,7 +159,7 @@ public sealed class CliCommandSession : IAsyncDisposable
         {
             if (!process.HasExited) process.Kill(entireProcessTree: false);
         }
-        catch (Exception ex) when (ex is InvalidOperationException or Win32Exception) { } // Never started, or exit raced.
+        catch (Exception ex) when (ex is InvalidOperationException or Win32Exception) { } // Never started, disposed, or exit raced.
     }
 }
 
@@ -153,8 +172,10 @@ internal sealed class CliSessionChannel : IAsyncDisposable
     private readonly SemaphoreSlim _writeGate = new(1, 1);
     private readonly ConcurrentDictionary<Guid, Pending> _pending = new();
     private readonly CancellationTokenSource _closing = new();
+    private readonly TaskCompletionSource _ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private Task _pump = Task.CompletedTask;
     private CliTransportException? _fault;
+    private int _inputClosed;
     private int _disposed;
 
     internal CliSessionChannel(TextWriter toCli, TextReader fromCli)
@@ -165,10 +186,21 @@ internal sealed class CliSessionChannel : IAsyncDisposable
 
     internal bool IsOpen => Volatile.Read(ref _fault) is null;
 
+    /// <summary>Completes when no frame will be read any more, for whatever reason.</summary>
+    internal Task Ended => _ended.Task;
+
     internal async Task OpenAsync(CancellationToken cancellationToken)
     {
-        var line = await _frames.ReadLineAsync(cancellationToken).ConfigureAwait(false);
-        CliCommandClient.ValidateHello(CliCommandClient.ParseFrame(line));
+        try
+        {
+            var line = await _frames.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+            CliCommandClient.ValidateHello(CliCommandClient.ParseFrame(line));
+        }
+        catch
+        {
+            _ended.TrySetResult();
+            throw;
+        }
         _pump = Task.Run(PumpAsync, CancellationToken.None);
     }
 
@@ -184,24 +216,31 @@ internal sealed class CliSessionChannel : IAsyncDisposable
         var pending = new Pending(request, progress);
         if (!_pending.TryAdd(request.RequestId, pending))
             throw new ArgumentException("The request ID is already in use in this session.", nameof(request));
-        // Checked after the add, so a session that broke in between still fails this request.
-        if (Volatile.Read(ref _fault) is { } broken && _pending.TryRemove(request.RequestId, out _))
-            throw Bind(broken, request);
+        // Checked after the add: a session that broke in between gets no request written to it.
+        if (Volatile.Read(ref _fault) is { } broken)
+            throw Abandon(pending, broken);
         try
         {
             await WriteLineAsync(line).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)
         {
-            var closed = new CliTransportException(CliTransportError.ProcessFailed,
-                "The CLI session input is closed.");
-            _pending.TryRemove(request.RequestId, out _);
-            Fail(closed);
-            throw Bind(closed, request);
+            Fail(new CliTransportException(CliTransportError.ProcessFailed, "The CLI session input is closed."));
+            throw Abandon(pending, Volatile.Read(ref _fault)!);
         }
         using var registration = cancellationToken.Register(
             () => _ = SendCancellationAsync(request.RequestId));
         return await pending.Completion.Task.ConfigureAwait(false);
+    }
+
+    // Takes a request that was never sent out of the session; its own caller gets the failure directly.
+    private CliTransportException Abandon(Pending pending, CliTransportException failure)
+    {
+        _pending.TryRemove(pending.Request.RequestId, out _);
+        pending.Completion.TrySetCanceled();
+        // Read so a failure the session already put there does not surface later as unobserved.
+        _ = pending.Completion.Task.Exception;
+        return Bind(failure, pending.Request);
     }
 
     private async Task SendCancellationAsync(Guid requestId)
@@ -219,6 +258,8 @@ internal sealed class CliSessionChannel : IAsyncDisposable
         await _writeGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
         try
         {
+            if (Volatile.Read(ref _fault) is not null || Volatile.Read(ref _inputClosed) != 0)
+                throw new IOException("The CLI session is closed.");
             await _toCli.WriteLineAsync(line.AsMemory(), CancellationToken.None).ConfigureAwait(false);
             await _toCli.FlushAsync(CancellationToken.None).ConfigureAwait(false);
         }
@@ -254,6 +295,7 @@ internal sealed class CliSessionChannel : IAsyncDisposable
             // Every way out of the pump ends the session, so no request waits on a stream nobody reads.
             Fail(new CliTransportException(CliTransportError.ProcessFailed,
                 "The CLI session ended without a confirmed operation outcome."));
+            _ended.TrySetResult();
         }
     }
 
@@ -303,9 +345,10 @@ internal sealed class CliSessionChannel : IAsyncDisposable
     private static CliTransportException Bind(CliTransportException failure, CommandRequest request) =>
         new(failure.Code, failure.Message, request.RequestId, request.CorrelationId, request.OperationId);
 
-    public async ValueTask DisposeAsync()
+    /// <summary>Closes the input, which asks the CLI to end; requests still in flight end with the session.</summary>
+    internal async Task CloseInputAsync()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        if (Interlocked.Exchange(ref _inputClosed, 1) != 0) return;
         await _writeGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
         try
         {
@@ -316,10 +359,17 @@ internal sealed class CliSessionChannel : IAsyncDisposable
         {
             _writeGate.Release();
         }
-        // The CLI closes its output once its input closed; a reader that still waits after the grace is released.
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        await CloseInputAsync().ConfigureAwait(false);
+        // The other side closes its output once its input closed; an in-memory reader is released after the grace.
         if (await Task.WhenAny(_pump, Task.Delay(CloseGrace, CancellationToken.None)).ConfigureAwait(false) != _pump)
             await _closing.CancelAsync().ConfigureAwait(false);
         await _pump.ConfigureAwait(false);
+        _ended.TrySetResult();
         _closing.Dispose();
         _writeGate.Dispose();
     }

@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.IO.Pipelines;
 using System.Text;
 using System.Text.Json;
@@ -142,6 +143,14 @@ public sealed class CliSessionTests
         var failure = await Assert.ThrowsAsync<CliTransportException>(() => waiting);
         Assert.Equal(CliTransportError.MalformedStream, failure.Code);
         Assert.False(channel.IsOpen);
+
+        // A broken session gets no further request: the other side could run it with nobody reading its answer.
+        await Assert.ThrowsAsync<CliTransportException>(() =>
+            channel.ExecuteAsync(Request("late"), null, CancellationToken.None));
+        Assert.True(toCli.Reader.TryRead(out var written));
+        var sent = Encoding.UTF8.GetString(written.Buffer.ToArray());
+        Assert.Contains("\"mine\"", sent, StringComparison.Ordinal);
+        Assert.DoesNotContain("\"late\"", sent, StringComparison.Ordinal);
     }
 
     [Theory]

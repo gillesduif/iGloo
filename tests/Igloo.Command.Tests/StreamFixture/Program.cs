@@ -26,6 +26,23 @@ if (args is ["--handle-probe", var mode])
     return 0;
 }
 
+// A session that breaks its stream ("g…") or ignores its closed input ("h…"), holding a file so a test sees it end.
+if (args is ["invoke", "--machine", "--session", var token])
+{
+    using var alive = new FileStream(Path.Join(Path.GetTempPath(), "igloo-session-fixture-" + token + ".lock"),
+        FileMode.Create, FileAccess.Write, FileShare.None);
+    await WriteAsync(new CommandStreamEvent("hello", CommandProtocol.Version,
+        Guid.Empty, Guid.Empty, "Igloo.Cli", "test-fixture"));
+    if (token.StartsWith('g'))
+    {
+        await Console.In.ReadLineAsync();
+        await WriteAsync(new CommandStreamEvent("accepted", CommandProtocol.Version,
+            Guid.NewGuid(), Guid.NewGuid()));
+    }
+    await Task.Delay(Timeout.InfiniteTimeSpan);
+    return 0;
+}
+
 // An isolated process fixture for the real CLI client reader. It does not
 // register capabilities in the product executable or perform native effects.
 await WriteAsync(new CommandStreamEvent("hello", CommandProtocol.Version,
