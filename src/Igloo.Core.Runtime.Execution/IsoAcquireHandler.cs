@@ -95,7 +95,11 @@ public sealed class IsoAcquireHandler(DistroLoader loader, IsoAcquisitionCoordin
             {
                 try
                 {
-                    await journal!.TransitionAsync(record.OperationId, LocalOperationState.Failed,
+                    // Its process may have written the outcome just before it gave the lease up.
+                    var current = await journal!.ReadAsync(record.OperationId, CancellationToken.None)
+                        .ConfigureAwait(false);
+                    if (current is null || !IsUnfinished(current)) continue;
+                    await journal.TransitionAsync(record.OperationId, LocalOperationState.Failed,
                         "iso.abandoned", failureCode: "IsoOperationAbandoned",
                         cancellationToken: CancellationToken.None).ConfigureAwait(false);
                 }

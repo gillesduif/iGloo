@@ -432,6 +432,37 @@ public sealed class IsoOperationAdmissionTests
     }
 
     [Fact]
+    public async Task AnOutcomeWrittenWhileTheLeaseWasGivenUpIsKept()
+    {
+        var directory = Path.Join(Path.GetTempPath(), "igloo-iso-operation-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var journal = new FileOperationJournal(directory);
+            var finished = Request() with { OperationId = Guid.NewGuid() };
+            await journal.CreateAsync(finished, IsoAcquireHandler.TargetIdentityHash("fedora-kde"));
+            await journal.TransitionAsync(finished.OperationId!.Value,
+                LocalOperationState.Running, "iso.acquiring");
+            var listedAsRunning = (await journal.ReadAsync(finished.OperationId.Value))!;
+            await journal.TransitionAsync(finished.OperationId.Value,
+                LocalOperationState.Completed, "iso.verified", ["Sha256Verified"]);
+            var acquisition = new RecordingAcquisition();
+
+            var result = await Dispatcher(new LateListingJournal(journal, listedAsRunning), acquisition)
+                .ExecuteAsync(Request());
+
+            Assert.True(result.Succeeded);
+            Assert.Equal(1, acquisition.Calls);
+            var kept = await journal.ReadAsync(finished.OperationId.Value);
+            Assert.Equal(LocalOperationState.Completed, kept!.State);
+            Assert.Null(kept.FailureCode);
+        }
+        finally
+        {
+            DeleteFixture(directory);
+        }
+    }
+
+    [Fact]
     public async Task AnOperationThatNeedsRecoveryIsNeverEndedAsAbandoned()
     {
         var directory = Path.Join(Path.GetTempPath(), "igloo-iso-operation-" + Guid.NewGuid().ToString("N"));
@@ -631,6 +662,29 @@ public sealed class IsoOperationAdmissionTests
             IReadOnlyList<string>? evidenceCodes = null, string? failureCode = null,
             string? continuationCode = null, CancellationToken cancellationToken = default) =>
             Task.FromException(new IOException("fixture journal is read-only"));
+    }
+
+    // Lists one record as it was a moment ago; every other call reaches the real journal.
+    private sealed class LateListingJournal(IOperationJournal inner, LocalOperationRecord stale)
+        : IOperationJournal
+    {
+        public Task<LocalOperationRecord?> ReadAsync(Guid operationId,
+            CancellationToken cancellationToken = default) => inner.ReadAsync(operationId, cancellationToken);
+
+        public async Task<IReadOnlyList<LocalOperationRecord>> FindAsync(string capabilityId,
+            string targetIdentityHash, CancellationToken cancellationToken = default) =>
+            (await inner.FindAsync(capabilityId, targetIdentityHash, cancellationToken))
+                .Select(record => record.OperationId == stale.OperationId ? stale : record).ToArray();
+
+        public Task CreateAsync(CommandRequest request, string targetIdentityHash,
+            CancellationToken cancellationToken = default) =>
+            inner.CreateAsync(request, targetIdentityHash, cancellationToken);
+
+        public Task TransitionAsync(Guid operationId, LocalOperationState state, string stage,
+            IReadOnlyList<string>? evidenceCodes = null, string? failureCode = null,
+            string? continuationCode = null, CancellationToken cancellationToken = default) =>
+            inner.TransitionAsync(operationId, state, stage, evidenceCodes, failureCode,
+                continuationCode, cancellationToken);
     }
 
     private sealed class UnusedPreflight : IPreflightChecker
