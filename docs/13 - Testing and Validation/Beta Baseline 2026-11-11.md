@@ -7,8 +7,8 @@ doc_status: current
 validation_status: partial
 availability: branch-only
 graph_cluster: delivery
-last_reviewed: 2026-11-23
-reviewed_commit: 0661895dc7a5dae55f82f6d64837e1e9b8f4e986
+last_reviewed: 2026-11-24
+reviewed_commit: fa8b85f43cac4b051681e217202aa26557f5e967
 sources: [src/Igloo.Preflight/DirectInstallService.cs, src/Igloo.Core/Preparation/SeedIdentityV1.cs, src/Igloo.Migration/FileStagingService.cs, src/Igloo.Migration/FileStagingService.Chromium.cs, src/Igloo.Migration/Chromium/LoginDataReader.cs, src/Igloo.Preflight/LinuxRemovalService.cs, src/Igloo.Preflight/WindowsPreflightChecker.cs, distros/_debian-family/agent/agent.py, distros/fedora-kde/agent/agent.py, distros/debian/preseed/igloo-bound-free-do-option.sh, tests/Igloo.Preflight.Tests/SeedStagingCopyTests.cs, tests/Igloo.Preflight.Tests/DirectInstallReadinessTests.cs, tools/vm-lab/Check-BootRegistration.ps1]
 aliases: []
 tags: [igloo]
@@ -593,6 +593,42 @@ Evidence: two screenshots by the owner. No wizard log of this attempt was handed
 **Not verified.** All of it in the wizard itself, in a VM: each message in its real case, the buttons in the real window, `Cancel` returning to the page before, and `Retry` after a preparation that had already made partitions (the path that going back and forward took before; no VM run covers it).
 
 **The r36 package (`b3dd11d`).** `artifacts\r36-b3dd11d\` and `artifacts\r36-b3dd11d.iso` in the main checkout. The published `iGloo.dll` holds `is still running`, `Previous download did not complete`, `Check the details and try again`, `Retry` and `Refresh`, and none of `go back one step`, `Staging failed` or `Disable BitLocker now`; the published `Igloo.Preflight.dll` holds `Multiple EFI system partitions detected on Disk` and `Remove conflicting OS partitions and try again`.
+
+## The wizard's backend moved into a CLI session for r37, 24 Nov (asked by the owner; unit tests, one process test and one probe on the host, L1 and L2)
+
+**Asked.** The owner had taken it that every step of Community already went through the CLI and asked for that before the VM test. Read in source at `e265d8c`: only Download did (`CliIsoWorkflow`, one CLI process per request). System Check, Linux Distribution, Configuration, Target Disk, Data Migration and Installation called the Platform in the wizard's own process through `IglooHost.AddCommunityBackend()`. The CLI had no capability that changes a disk. The owner was told that [[02 - Architecture/Architecture Convergence Plan]] puts this step (AC-09) behind AC-04 to AC-08 and that it replaces the path r25 to r36 tested; the owner decided to do it now.
+
+**Change.**
+- The wizard composes no backend. `IglooApp.RegisterServices` registers one proxy per Host interface (`src/Igloo.Community.App/CommunityBackend.cs`); the view models are unchanged.
+- The backend is the same set of services, composed by `IglooHost.CreateCommunityAsync` in a CLI process the wizard starts once: `cli\Igloo.Cli.exe invoke --machine --session community`. It lives as long as the wizard, so what the preparation leaves in memory is there when `Restart` registers the boot entry. Nothing of that state is written to disk for a later process.
+- The session is new in the machine transport (`CliCommandSession` in `Igloo.Cli.Client`, `RunMachineSessionAsync` in the CLI): many requests over one process, routed by request ID, each ending with its own result. Cancelling sends a cancellation and waits for that result. The public frames keep their shape.
+- Twenty-two private capabilities under `community.` carry the calls (`CommunityContract.cs`, `CommunityHandlers.cs` in `Igloo.Core.Host`), one per call of the Host interfaces. They are registered only in a session started with the `community` profile.
+- A failure in the backend travels as data and is raised again in the wizard as the type the backend raised, with its message, its heading (a refusal), its Windows error code and the backend's stack. A type the wizard's side cannot construct becomes the nearest ancestor it can. The view models' `catch` clauses therefore see what they saw before.
+- Progress travels in the phase text of the public progress frame. The backend thins it the way the Installation page already did (at most one per 100 ms, every change of step or text and the last one always), because the frame writer drops progress when its queue is full.
+- Linux removal accepts only installations and installer leftovers that the same backend process reported in a system check; a caller cannot describe a partition of its own.
+- If the wizard's process ends while a request is in flight, the CLI process ends at once (`Process.Kill` on itself). This is what the same work did when it ran inside the wizard; tools it had started, such as `diskpart`, finish as before.
+- The session moves its own standard handles to the null device. Read in source: every tool the Platform starts captures output and leaves input alone, so started from the CLI it would have had the wizard's request pipe as its input.
+- The backend's log lines go to `%LOCALAPPDATA%\Igloo\logs\igloo-cli-<date>.log`, in the line format of the wizard's own `igloo-<date>.log` beside it. The log on the Installation page shows the last lines of both as one log, ordered by their times (`LogTailMerge`). `Collect-WindowsEvidence.ps1` already copies every file of that folder; it now counts the error lines of both files of the newest day.
+- The session never leaves a CLI process running whose output nobody reads: when its stream breaks or ends, the process is ended, and closing a session ends a process that ignores its closed input. A request is never written to a session that has broken.
+- If the CLI process ends while the wizard stays open, the next call starts a new one, and only on the package the first one ran (its content hash, read behind the first start). The first start checks the package's layout and not its contents: measured on the host for the r36 build, reading the 576 packaged files (128 MB) took 2.6 s, which the window would have waited for.
+- Download is as it was: one CLI process per request.
+- `CliReviewedInstallationWorkflow` is no longer registered; nothing asked for it. The file and its tests stay.
+
+**Differences a user can meet.**
+- The Platform's lines are in `igloo-cli-<date>.log`, not in `igloo-<date>.log`.
+- Task Manager shows `Igloo.Cli.exe` under iGloo while the wizard is open.
+- The window appears after the CLI process has started and answered the catalogue request. That time is not measured.
+- Read in source, not run: if the CLI process ends between the preparation and `Restart`, the new process has no preparation and `Restart` shows `Installer boot entry could not be registered` each time (`DirectInstallPreparationCompletion.RegisterAsync` refuses). Starting the wizard again prepares again, which is the second-attempt path.
+
+**Tests (52 new).** `CliSessionTests` (13): requests in turn and at the same time over one process; a cancelled request ends with its own result and the session stays open; a session that loses its caller with work in flight is abandoned; a process that ends fails every waiting request; a frame for a request nobody sent breaks the session and no later request is written to it; what counts as a cancellation line; the built CLI offers the `community` family only in the `community` session and answers the catalogue request there. `CliProcessBoundaryTests` (5 more, against real processes): the two halves of the probe below; a session whose stream breaks ends its process; closing a session ends a process that ignores its closed input; a pinned session starts only on the package it was pinned to. `CommunityBackendTests` (30): each proxy against the real handlers over stand-ins for the eight Host interfaces, with every request, frame and result passed through its wire text: arguments and results unchanged, progress in order, each failure type the view models name, a Windows error with its code and the backend stack, cancellation, Linux removal refused for a partition the backend did not report, and the wizard's service registrations containing no Platform service. `LogTailMergeTests` (3) and `BackendLogFileTests` (1): the two logs in the order of their lines, and the backend's line format.
+
+**Observed on the host (L2).** `CliProcessBoundaryTests.A_program_the_session_starts…`: a program started with captured output and untouched input, the way the Platform starts its tools, took the line meant for its parent (`child:secret`) without the detachment and did not with it (`parent:secret`). A program started with nothing captured gets a console of its own and neither reads nor writes the pipes; seen when the first form of the probe waited on that console.
+
+**Review.** Three read-only reviewers read the change (transport, parity of the install path, safety of the new surface); seven findings, each checked in the code afterwards. Confirmed and fixed: `COMException` and `ManagementException` from a storage query arrived as an unknown type, which the space check on Target Disk does not catch although it names both; a session whose stream broke left its process working unread and could still be sent a request; closing a session waited on a read that only returns when the process is gone; a restarted session ran whatever was in `cli\` at that moment; the log view showed one of the two files. Confirmed and left as described above: the dead end at `Restart` after the CLI process ended. No finding named a frame the CLI writes that the client rejects.
+
+**Gate at `fa8b85f`.** Build `-warnaserror` clean; 2,442 tests, 2,441 passed, 0 failed, 1 skipped; 47 agent test scripts pass in WSL.
+
+**Not verified.** All of it in a VM: no step of the wizard has run through the session outside the tests, and `CliSessionTransport` (the start, the restart and the pin in the wizard) has no test of its own. In particular the Installation page's log view, a cancel during Data Migration and during the preparation, ending iGloo in Task Manager during the preparation (the CLI process must be gone and the second attempt must start), the cleanup task after the installation (it starts `iGloo.exe --boot-cleanup`, which now opens a session), `Disable BitLocker`, and the start time of the window. The secrets of Data Migration (the Linux password) now cross a pipe between the two processes; they are in no argument, journal or log line of this change, but nothing protects them beyond that (AC-05 is open). A local process with administrator rights can start the same session and send the same requests.
 
 ## Read in source, not changed
 

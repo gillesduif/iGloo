@@ -66,3 +66,5 @@ Each item was checked against the beta sentence (install, migrate, again after a
 ## Not on this list, on purpose
 
 Exact recovery proofs for boot registration and storage (AC-06), `migration.prepare/execute/verify` as public CLI capabilities (AC-07/08), and the CLI process-gateway governance (AC-01/03) are valuable and stay on their own track. They are not what a beta tester needs to install Linux.
+
+**24 Nov, by the owner's decision.** One part of that track was taken into the beta: since r37 the Community wizard hosts no backend, and every backend call goes to a `community` session of the packaged CLI over a private capability family (L1 and one probe on the host; see the r37 section of [[13 - Testing and Validation/Beta Baseline 2026-11-11]]). It moves the calls and nothing else: there is still no public `migration.prepare/execute/verify`, no approval, no SecretHandle and no recovery proof, the decision record AC-01 asks for is not written, and [ADR-014](../decisions/014-boot-registration-is-not-gated.md) stands. Every VM run recorded so far ran the backend inside the wizard's process, so the runs that prove the beta sentence start again at r37.

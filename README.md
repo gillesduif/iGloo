@@ -32,7 +32,7 @@ the **CLI** share the same engine and are in development.
 | <img src="docs/assets/iGlooCommunity.svg" width="56" alt=""> | **[Community](docs/05%20-%20Community/Community%20Overview.md)** | Desktop wizard. Installs a distribution next to Windows and migrates the user's data and settings. | **0.2-alpha** released |
 | <img src="docs/assets/iGlooFleet.svg" width="56" alt=""> | **[Fleet](https://github.com/gillesduif/iGloo-Fleet)** | Endpoint administration for organisations: an agent per endpoint, a server control plane and a web console to migrate a Windows fleet to Linux and manage it afterwards. Own repository, source-available. | In development |
 | <img src="docs/assets/iGlooAI.svg" width="56" alt=""> | **[One](docs/06%20-%20One/iGloo%20One%20Overview.md)** | Conversational shell with the Tux mascot. Inspects the machine through the CLI; no AI model integrated yet. | Early development |
-| <img src="docs/assets/iGlooCLI.svg" width="56" alt=""> | **[CLI](docs/03%20-%20CLI%20and%20Command%20Contract/CLI%20and%20Command%20Contract%20Overview.md)** | `Igloo.Cli.exe`: human commands, `--json` output, JSON Lines `invoke --machine` transport. 19 public capabilities, none destructive. | In development |
+| <img src="docs/assets/iGlooCLI.svg" width="56" alt=""> | **[CLI](docs/03%20-%20CLI%20and%20Command%20Contract/CLI%20and%20Command%20Contract%20Overview.md)** | `Igloo.Cli.exe`: human commands, `--json` output, JSON Lines `invoke --machine` transport. 19 public capabilities, none destructive. The Community wizard runs its backend in a private session of the same executable. | In development |
 
 All four sit on one **Platform**: the Core engine, its safety gates and the
 distribution plugins. Frontends propose; Core validates against live machine
