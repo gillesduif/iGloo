@@ -125,30 +125,38 @@ public sealed partial class DirectInstallViewModel : ObservableObject
     {
         try
         {
-            var newest = new DirectoryInfo(LogDirectory)
-                .EnumerateFiles("igloo-*.log")
-                .OrderByDescending(f => f.LastWriteTimeUtc)
-                .FirstOrDefault();
-            if (newest is null)
+            // The wizard and the CLI process that runs its backend each write a file per day.
+            var files = new DirectoryInfo(LogDirectory).EnumerateFiles("igloo-*.log")
+                .OrderByDescending(f => f.LastWriteTimeUtc).ToArray();
+            var backend = files.FirstOrDefault(IsBackendLog);
+            var wizard = files.FirstOrDefault(f => !IsBackendLog(f));
+            if (wizard is null && backend is null)
             {
                 LogTail = "No log available.";
                 return;
             }
 
-            using var fs = new FileStream(newest.FullName, FileMode.Open, FileAccess.Read,
-                                          FileShare.ReadWrite | FileShare.Delete);
-            if (fs.Length > LogTailBytes)
-                fs.Seek(-LogTailBytes, SeekOrigin.End);
-            using var reader = new StreamReader(fs);
-            var lines = reader.ReadToEnd().Split('\n');
-            LogTail = string.Join("\n", lines.Skip(Math.Max(0, lines.Length - LogTailLines)))
-                            .TrimStart('\r', '\n');
+            LogTail = LogTailMerge.Merge(ReadTail(wizard), ReadTail(backend), LogTailLines);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
                                       or SecurityException or DirectoryNotFoundException)
         {
             LogTail = "The log could not be read.";
         }
+    }
+
+    private static bool IsBackendLog(FileInfo file) =>
+        file.Name.StartsWith("igloo-cli-", StringComparison.OrdinalIgnoreCase);
+
+    private static string[] ReadTail(FileInfo? file)
+    {
+        if (file is null) return [];
+        using var fs = new FileStream(file.FullName, FileMode.Open, FileAccess.Read,
+                                      FileShare.ReadWrite | FileShare.Delete);
+        if (fs.Length > LogTailBytes)
+            fs.Seek(-LogTailBytes, SeekOrigin.End);
+        using var reader = new StreamReader(fs);
+        return reader.ReadToEnd().Split('\n');
     }
 
     [RelayCommand]
