@@ -8,7 +8,7 @@ validation_status: partial
 availability: branch-only
 graph_cluster: delivery
 last_reviewed: 2026-11-24
-reviewed_commit: fa8b85f43cac4b051681e217202aa26557f5e967
+reviewed_commit: 301b7f718e33998efaf8884133ece9792de4509c
 sources: [src/Igloo.Preflight/DirectInstallService.cs, src/Igloo.Core/Preparation/SeedIdentityV1.cs, src/Igloo.Migration/FileStagingService.cs, src/Igloo.Migration/FileStagingService.Chromium.cs, src/Igloo.Migration/Chromium/LoginDataReader.cs, src/Igloo.Preflight/LinuxRemovalService.cs, src/Igloo.Preflight/WindowsPreflightChecker.cs, distros/_debian-family/agent/agent.py, distros/fedora-kde/agent/agent.py, distros/debian/preseed/igloo-bound-free-do-option.sh, tests/Igloo.Preflight.Tests/SeedStagingCopyTests.cs, tests/Igloo.Preflight.Tests/DirectInstallReadinessTests.cs, tools/vm-lab/Check-BootRegistration.ps1]
 aliases: []
 tags: [igloo]
@@ -633,6 +633,20 @@ Evidence: two screenshots by the owner. No wizard log of this attempt was handed
 **The r37 package (`09705bc`).** `artifacts\r37-09705bc\` and `artifacts\r37-09705bc.iso` in the main checkout. The published `iGloo.dll` holds `CliSessionTransport` and `LogTailMerge`, `cli\Igloo.Cli.dll` holds `ProtocolHandles` and `RunMachineSessionAsync`, and `cli\Igloo.Core.Host.dll` holds `CommunityGateway`. Observed on the host with the published files (L2): a program outside the repository opened the `community` session of `publish\cli\Igloo.Cli.exe` three times and sent the catalogue request and nothing else. The session was open after 234 to 338 ms and the catalogue answered after 265 to 378 ms. No CLI process was left afterwards, and the backend's lines were in `igloo-cli-20261124.log` in the wizard's line format.
 
 **Reported by the owner, 24 Nov.** While testing r37 in the VM the owner wrote that Debian already started ("ik zie debian alvast al booten"). No evidence folder of an r37 run had been delivered when this was written, so it is his report and not L3.
+
+## A download whose process ended kept its distribution blocked, 24 Nov (read in source; unit tests, L1)
+
+Found while reading the operation journal, not seen in a run. `301b7f7`; not in r37.
+
+**Read in source.** `IsoAcquireHandler.AdmitAsync` refused a new acquisition while an earlier operation for the same image was not `Completed`, `Failed` or `Cancelled`, and only the process that runs an acquisition writes one of those states. The Download page asks `iso.operations` first, shows `Previous download did not complete` for an unfinished operation and offers `Refresh`, which asks again. An acquisition whose process ended without writing its outcome (power loss, a restart of the PC, an ended `Igloo.Cli.exe`) therefore kept the download of that distribution blocked until its journal file was removed by hand. Two cases are not affected: `Cancel` writes `Cancelled`, and a wizard closed during a download leaves the CLI running until the image is complete, after which it writes `Completed` (closed input does not end a single request, and progress frames are written without waiting).
+
+**Change.** The process that works on an image holds the lease `iso:<distro>` from before `Running` until its outcome is written. When an unfinished operation exists and no process holds that lease, the next acquisition ends the operation as `Failed` with stage `iso.abandoned` and failure code `IsoOperationAbandoned`, and continues. `iso.operations` lists an unfinished operation only while the lease is held. While a process holds the lease the stop is unchanged, an operation in `RecoveryRequired` is never ended this way, and when the journal cannot be written the stop stays. The image is acquired and verified as before: a partial file is resumed and a file with a wrong SHA-256 is deleted (`IsoAcquisitionService`, read in source).
+
+**Tests.** `AnUnfinishedOperationThatNoProcessOwnsIsEndedAndTheNextAcquisitionRuns` (three cases, which failed before the change), `AnAbandonedOperationThatCannotBeEndedKeepsTheStop` and `AnOperationThatNeedsRecoveryIsNeverEndedAsAbandoned`. `ReopenedJournalFindsAnUnfinishedIsoOperationForTheSelectedDistro` expected the stop for an unfinished operation that nobody owned; it now holds the image lease while it expects the stop, and its assertions are otherwise the same. Gate at `301b7f7`: build `-warnaserror` clean; 2,447 tests, 2,446 passed, 0 failed, 1 skipped.
+
+**Left as it is.** A request that another process admitted in the instant before it takes the lease, or that released the lease on a failure and has not written its outcome yet, can be ended as abandoned. That request then reports the status stop and no second download runs.
+
+**Not verified.** No run. For r38: end `Igloo.Cli.exe` in Task Manager during a download, or power off the guest, start the wizard again and see the download continue.
 
 ## Read in source, not changed
 
