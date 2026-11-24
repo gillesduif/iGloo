@@ -23,6 +23,7 @@ internal sealed class CliSessionTransport(string applicationDirectory)
 {
     private readonly SemaphoreSlim _gate = new(1, 1);
     private CliCommandSession? _session;
+    private Task<byte[]>? _identity;
     private bool _disposed;
     private int _closing;
 
@@ -45,9 +46,26 @@ internal sealed class CliSessionTransport(string applicationDirectory)
                 _session = null;
                 await ended.DisposeAsync().ConfigureAwait(false);
             }
+            // A session after the first runs only the package the first one ran.
+            var pinned = _identity is null ? default : new ReadOnlyMemory<byte>(await _identity.ConfigureAwait(false));
+            if (_identity is not null && pinned.IsEmpty)
+                throw new CliTransportException(CliTransportError.IdentityMismatch,
+                    "The packaged CLI files could not be verified.");
             // Not the caller's token: one cancelled request must not end the start every other request waits for.
             _session = await CliCommandSession.StartForApplicationAsync(applicationDirectory,
-                CommunityCapabilities.SessionProfile, CancellationToken.None).ConfigureAwait(false);
+                CommunityCapabilities.SessionProfile, pinned, CancellationToken.None).ConfigureAwait(false);
+            // Read behind the first start, so the window does not wait for it.
+            _identity ??= Task.Run(() =>
+            {
+                try
+                {
+                    return CliCommandSession.ReadApplicationPackageIdentity(applicationDirectory);
+                }
+                catch (CliTransportException)
+                {
+                    return [];
+                }
+            });
             return _session;
         }
         finally
