@@ -20,7 +20,7 @@ These AC items are **PROPOSALS derived from whitepaper §§18–20 and observed 
 
 | ID | Source and dependency | Blocker / current evidence | Acceptance evidence |
 | --- | --- | --- | --- |
-| AC-01 | PDF A2; DR-01/02 | Shared Host allowance conflicts with process target | Reviewed ADR plus aligned spec and transition scope |
+| AC-01 | PDF A2; DR-01/02 | [ADR-017](../decisions/017-community-reaches-the-platform-through-a-cli-session.md) written 2026-11-24 on the owner's decision; the box below waits for his reading of the text | Reviewed ADR plus aligned spec and transition scope |
 | AC-02 | PDF A3/A4/A10; AC-01 | CLI Client exists, packaging/signature assurance open | Real process compatibility, substitution and failure tests |
 | AC-03 | PDF A2/A3; AC-02 | Community/Agent Host edges | Cross-client parity plus prohibitive architecture tests |
 | AC-04 | PDF §7.4; AC-03 | Advisory allocation covers only NTFS shrink | Exact complete writer/readback and installer geometry tests |
@@ -28,7 +28,7 @@ These AC items are **PROPOSALS derived from whitepaper §§18–20 and observed 
 | AC-06 | PDF A8; AC-04 | Exact recovery remains unavailable | Independently verified risk-proportional restoration evidence |
 | AC-07 | PDF A5/A8; AC-04–06 | `migration.prepare` unregistered | Atomic revalidation, leases, durable OperationId |
 | AC-08 | PDF A5/A9; AC-07 | No cross-reboot migration producer/verifier | Crash/replay/reboot/postcondition and failure-state tests |
-| AC-09 | PDF A1/A2; AC-03 and AC-08 | Community private Host mutation path | CLI semantic parity and safe transition VM evidence |
+| AC-09 | PDF A1/A2; AC-03 and AC-08 | Calls moved to a `community` CLI session on 2026-11-24 (ADR-017), ahead of AC-08; L1, no VM run | CLI semantic parity and safe transition VM evidence |
 | AC-10 | PDF A2/A6; AC-03 | Fleet Agent Host adapter | Agent-only CLI tests; Server boundary and sanitized protocol proof |
 | AC-11 | PDF A7; AC-08 | Provider evidence varies by distro | Fixture, installer, first-boot and hardware matrix |
 | AC-12 | PDF §§16/19; AC-02 and AC-11 | Release and branch claims differ | Published package, version, trust, hardware and support review |
